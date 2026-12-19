@@ -3054,6 +3054,51 @@ export function orderPages(list) {
 let openedOnHome = true;
 let lastHour12 = null;
 
+// A cross-origin web player cannot be paused by the panel. Remember Custom HTML frames that entered fullscreen,
+// even after the player or Back closes it, and discard their browsing context when leaving that page. Ordinary web
+// widgets (including signed-in dashboards that never entered fullscreen) keep their existing page-to-page state.
+const fullscreenWebFrames = new Set();
+const parkedFullscreenFrames = new Map();
+function rememberFullscreenWebFrame() {
+  const frame = document.fullscreenElement;
+  if (frame?.matches('iframe.html-frame') && frame.closest('.w-html.url-html')) fullscreenWebFrames.add(frame);
+}
+// Rotation and system-bar changes resize the panel underneath the video. Rebuilding it while fullscreen
+// would destroy the iframe that owns the fullscreen surface.
+let fullscreenLayoutPending = false;
+function layoutResizedPanel() {
+  fullscreenLayoutPending = false;
+  buildLayout();
+  goPage(curPage, true);
+  fitPageBar();
+}
+document.addEventListener('fullscreenchange', () => {
+  rememberFullscreenWebFrame();
+  if (!document.fullscreenElement && fullscreenLayoutPending) requestAnimationFrame(() => {
+    if (!document.fullscreenElement && fullscreenLayoutPending) layoutResizedPanel();
+  });
+});
+
+function leaveFullscreenPage(from, to) {
+  rememberFullscreenWebFrame();
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  for (const frame of fullscreenWebFrames) {
+    if (!frame.isConnected) { fullscreenWebFrames.delete(frame); continue; }
+    if (!from?.contains(frame)) continue;
+    // Removing the iframe, rather than hiding it, stops its audio/video with no player-specific messaging API.
+    const place = document.createComment('fullscreen web frame');
+    frame.replaceWith(place);
+    parkedFullscreenFrames.set(place, frame);
+    fullscreenWebFrames.delete(frame);
+  }
+  for (const [place, frame] of parkedFullscreenFrames) {
+    if (!place.isConnected) { parkedFullscreenFrames.delete(place); continue; }
+    if (!to?.contains(place)) continue;
+    place.replaceWith(frame); // reload only this player when the user returns to its page
+    parkedFullscreenFrames.delete(place);
+  }
+}
+
 export const isPortrait = () => window.innerHeight > window.innerWidth * 1.05;
 
 // Settings › Display › More rows on a tablet. Off by default, so an arranged tablet keeps its 12 × 6 pages.
@@ -3097,6 +3142,8 @@ export function buildLayout() {
   mainCount = ordered.main;
   for (const m of mounted) { try { m.inst.destroy?.(); } catch (_) {} }
   mounted = [];
+  fullscreenWebFrames.clear();
+  parkedFullscreenFrames.clear();
   closeSheet();
   pager.replaceChildren();
   ringShift = 0; // the new pages start in their own order
@@ -4089,6 +4136,8 @@ export function onScroll() {
   const p = subOpen >= 0 ? subOpen : Math.min(mainCount - 1, pageAt(Math.round(pager.scrollLeft / pageWidth())));
   if (p === curPage) return;
   const prev = curPage;
+  // Pages stay mounted beside one another. Close fullscreen and release its video only when another page lands.
+  if (prev >= 0) leaveFullscreenPage(pager.children[prev], pager.children[p]);
   curPage = p;
   // a smooth goPage() over several pages passes the ones between: they are still its move, until it lands or runs out
   const going = !!goingTo && Date.now() < goingTo.until;
@@ -4762,7 +4811,13 @@ window.onAndroidBack = () => {
   else if (curPage !== homeIndex()) goPage(homeIndex(), true);
   else openOverview();
 };
-window.addEventListener('resize', () => { buildLayout(); goPage(curPage, true); fitPageBar(); });
+window.addEventListener('resize', () => {
+  if (document.fullscreenElement?.matches('iframe.html-frame') && fullscreenWebFrames.has(document.fullscreenElement)) {
+    fullscreenLayoutPending = true;
+    return;
+  }
+  layoutResizedPanel();
+});
 
 let lastMoveTouch = 0;
 function noteMove() {

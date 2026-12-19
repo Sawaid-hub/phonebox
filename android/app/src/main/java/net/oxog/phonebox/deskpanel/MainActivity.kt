@@ -75,6 +75,13 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var web: WebView
     /** False when Android could not start its WebView (#385): the activity then only shows why. */
     private val hasWeb get() = ::web.isInitialized
+    private data class FullscreenView(
+        val overlay: FrameLayout,
+        val callback: WebChromeClient.CustomViewCallback,
+        val hadFullscreenFlag: Boolean,
+        val panelAccessibility: Int,
+    )
+    private var fullscreenView: FullscreenView? = null
     private val panelLanguageTag = Regex("auto|[a-z]{2}(-[A-Za-z]{2,4})?")
     // owner (GitHub's user and organization names) / repository
     private val gitHubRepo = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
@@ -586,6 +593,14 @@ class MainActivity : Activity(), SensorEventListener {
                     Log.e("PhoneBoxWeb", "${message.sourceId()}:${message.lineNumber()} ${message.message()}")
                 return true
             }
+
+            override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+                showFullscreenView(panel, view, callback)
+            }
+
+            override fun onHideCustomView() {
+                if (hasWeb && panel === web) dismissFullscreenView(requestExit = false)
+            }
         }
         panel.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -611,7 +626,10 @@ class MainActivity : Activity(), SensorEventListener {
             // Old WebView without document-start scripts: hand the bridge key to the main frame only (evaluateJavascript
             // never runs in iframes), and only when it shows the panel. Bridge calls before it arrives get nothing.
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
-                if (view === web && screenPath != null) stopScreenVideo() // a reloaded panel no longer shows that picture
+                if (view === web) {
+                    dismissFullscreenView()
+                    if (screenPath != null) stopScreenVideo() // a reloaded panel no longer shows that picture
+                }
                 giveKey(view, url)
             }
             override fun onPageFinished(view: WebView, url: String?) {
@@ -725,6 +743,7 @@ class MainActivity : Activity(), SensorEventListener {
      *  The page restores its own night screen from storage; immersive mode and the standby screen hold are re-applied. */
     private fun recoverPanelWebView(gone: WebView) {
         if (destroyed || isFinishing || isDestroyed || gone !== web) return // a late callback from an old view
+        dismissFullscreenView(requestExit = false, restoreFocus = false)
         stopScreenVideo()
         screenSurface = null // goes with the old content view
         (gone.parent as? ViewGroup)?.removeView(gone)
@@ -975,6 +994,47 @@ class MainActivity : Activity(), SensorEventListener {
         }
     }
 
+    /** The WebView checks the user gesture and hands us the surface it uses for fullscreen content. Keep the panel
+     * attached and laid out behind it so page changes can still be handled, and respect the phone's chosen orientation. */
+    private fun showFullscreenView(panel: WebView, view: View, callback: WebChromeClient.CustomViewCallback) {
+        val parent = panel.parent as? FrameLayout
+        if (destroyed || !resumed || isFinishing || !hasWeb || panel !== web || fullscreenView != null ||
+            parent == null || view.parent != null) {
+            callback.onCustomViewHidden()
+            return
+        }
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(0xFF000000.toInt())
+            isClickable = true // touches outside the custom view must not reach the panel underneath
+            isFocusableInTouchMode = true
+            addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        val flag = WindowManager.LayoutParams.FLAG_FULLSCREEN
+        fullscreenView = FullscreenView(overlay, callback, window.attributes.flags and flag != 0, panel.importantForAccessibility)
+        panel.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        parent.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        window.addFlags(flag)
+        hideSystemUi()
+        if (!view.requestFocus()) overlay.requestFocus()
+    }
+
+    /** Back and lifecycle exits ask WebView to leave fullscreen; its own onHideCustomView only removes the overlay.
+     * Clear our state first since the callback can call onHideCustomView again. */
+    private fun dismissFullscreenView(requestExit: Boolean = true, restoreFocus: Boolean = true): Boolean {
+        val full = fullscreenView ?: return false
+        fullscreenView = null
+        (full.overlay.parent as? ViewGroup)?.removeView(full.overlay)
+        full.overlay.removeAllViews()
+        if (!full.hadFullscreenFlag) window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        if (hasWeb) {
+            web.importantForAccessibility = full.panelAccessibility
+            if (restoreFocus) web.requestFocus()
+        }
+        hideSystemUi()
+        if (requestExit) full.callback.onCustomViewHidden()
+        return true
+    }
+
     /**
      * The panel is made for touch, so a press of the main mouse button is handed to the page as a finger: a click taps,
      * a drag swipes between pages, a long press holds. A mouse shared from the computer (Input Leaf, Deskflow) sends its
@@ -1054,6 +1114,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (dismissFullscreenView()) return
         // Kiosk behaviour: Back does not leave the app, it returns to the first page.
         if (!hasWeb) return super.onBackPressed() // nothing to return to without the panel
         web.evaluateJavascript("window.onAndroidBack && window.onAndroidBack()", null)
@@ -1150,6 +1211,7 @@ class MainActivity : Activity(), SensorEventListener {
             resumed = false
             torch.set(false)
         }
+        dismissFullscreenView()
         cancelHaVoiceRequests()
         link.searchesAutomatically = false
         PhoneMediaMonitor.onChange = null
@@ -1169,6 +1231,7 @@ class MainActivity : Activity(), SensorEventListener {
     override fun onDestroy() {
         destroyed = true
         resumed = false
+        dismissFullscreenView(restoreFocus = false)
         cancelHaVoiceRequests()
         haVoiceExecutor.shutdownNow()
         PhoneMediaMonitor.onChange = null
